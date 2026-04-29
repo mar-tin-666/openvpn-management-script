@@ -258,6 +258,27 @@ showLog() {
     echo "... under construction ..."
 }
 
+# Function to refresh CRL and restart OpenVPN servers
+refreshCrl() {
+    echo "Refreshing CRL..."
+    cd "$easyRsaPath" || exit
+    ./easyrsa gen-crl
+    chmod 644 "$crlPemFile"
+    cp "$crlPemFile" "$openvpnCrlFile"
+    chmod 644 "$openvpnCrlFile"
+    echo "CRL next update: $(openssl crl -in "$crlPemFile" -noout -nextupdate 2>/dev/null)"
+    cd - > /dev/null || exit
+
+    echo "Restarting OpenVPN servers..."
+    for file in "$serverConfigPath"/*.conf; do
+        if [[ -f "$file" ]]; then
+            filename="$(basename "$file" .conf)"
+            echo "[Restarting] $filename"
+            systemctl restart "openvpn-server@$filename"
+        fi
+    done
+}
+
 # Function to add a new client profile
 addProfile() {
     local profileName="$1"
@@ -312,6 +333,7 @@ addProfile() {
         echo ""
         echo "${bold}$profileName${normal} - client added, configuration is available at $outputClientPath/$profileName.ovpn"
         cd - > /dev/null || exit
+        refreshCrl
     fi
 }
 
@@ -341,12 +363,7 @@ removeProfile() {
 
 
                 echo "Backup created: $backup"
-                echo "Refreshing CRL..."
-                cd "$easyRsaPath" || exit
-                ./easyrsa gen-crl
-                cp "$crlPemFile" "$openvpnCrlFile"
-                chmod 644 "$openvpnCrlFile"
-                cd - > /dev/null || exit
+                refreshCrl
 
                 echo ""
                 echo "${bold}$profileName${normal} - client removed"
@@ -392,34 +409,121 @@ copyProfiles() {
     fi
 }
 
-# Restart OpenVPN service (with all servers)
-restartServers() {
-    echo "Restarting OpenVPN servers..."
-    for file in "$serverConfigPath"/*.conf; do
-        if [[ -f "$file" ]]; then
-            filename="$(basename "$file" .conf)"
-            echo "[Restarting] $filename"
-            systemctl restart openvpn-server@$filename
+# Restart/start/stop OpenVPN service (optionally a single server)
+manageServers() {
+    local action="$1"
+    local serverName="$2"
+
+    if [[ -n "$serverName" ]]; then
+        local file="$serverConfigPath/$serverName.conf"
+        if [[ ! -f "$file" ]]; then
+            echo "Server config not found: $file"
+            exit 1
         fi
-    done
+        echo "[${action^}ing] $serverName"
+        systemctl "$action" "openvpn-server@$serverName"
+    else
+        echo "${action^}ing all OpenVPN servers..."
+        for file in "$serverConfigPath"/*.conf; do
+            if [[ -f "$file" ]]; then
+                filename="$(basename "$file" .conf)"
+                echo "[${action^}ing] $filename"
+                systemctl "$action" "openvpn-server@$filename"
+            fi
+        done
+    fi
+}
+
+# Edit server config file
+editServer() {
+    local serverName="$1"
+    if [[ -z "$serverName" ]]; then
+        echo "No server name provided!"
+        exit 1
+    fi
+    local file="$serverConfigPath/$serverName.conf"
+    if [[ ! -f "$file" ]]; then
+        echo "Server config not found: $file"
+        exit 1
+    fi
+    ${EDITOR:-vi} "$file"
+}
+
+# Edit client CCD (per-client config) file
+editProfileCcd() {
+    local profileName="$1"
+    if [[ -z "$profileName" ]]; then
+        echo "No profile name provided!"
+        exit 1
+    fi
+    local file="$configClientPath/$profileName"
+    [[ ! -f "$file" ]] && touch "$file"
+    ${EDITOR:-vi} "$file"
+}
+
+# View client CCD (per-client config) file
+viewProfileCcd() {
+    local profileName="$1"
+    if [[ -z "$profileName" ]]; then
+        echo "No profile name provided!"
+        exit 1
+    fi
+    local file="$configClientPath/$profileName"
+    if [[ ! -f "$file" ]]; then
+        echo "No client config file found for '$profileName' ($file)"
+    else
+        cat "$file"
+    fi
+}
+
+# Show profile certificate info
+showProfileInfo() {
+    local profileName="$1"
+    if [[ -z "$profileName" ]]; then
+        echo "No profile name provided!"
+        exit 1
+    fi
+    local certFile="$issuedPath/$profileName.crt"
+    if [[ ! -f "$certFile" ]]; then
+        echo "Certificate not found for profile '$profileName' ($certFile)"
+        exit 1
+    fi
+    openssl x509 -in "$certFile" -noout -subject -issuer -dates
 }
 
 # Command handling
 case "$1" in
-    add) addProfile "$2" "$3" ;;
-    remove) removeProfile "$2" ;;
-    copy) copyProfiles "$2" ;;
-    info) showInfo ;;
-    check) checkCertificates "$2" ;;
-    log) showLog "$2" ;;
-    status) checkServerStatus ;;
-    restart) restartServers ;;
-    list)
+    profile)
         case "$2" in
-            profiles) listClients ;;
+            add)     addProfile "$3" "$4" ;;
+            remove)  removeProfile "$3" ;;
+            copy)    copyProfiles "$3" ;;
+            check)   checkCertificates "$3" ;;
+            list)    listClients ;;
             configs) listConfigs ;;
-            servers) listServers ;;
+            log)     showLog "$3" ;;
+            info)    showProfileInfo "$3" ;;
+            edit)    editProfileCcd "$3" ;;
+            config)
+                case "$3" in
+                    view) viewProfileCcd "$4" ;;
+                    edit) editProfileCcd "$4" ;;
+                    *)    usage ;;
+                esac
+                ;;
             *) usage ;;
+        esac
+        ;;
+    server)
+        case "$2" in
+            list)    listServers ;;
+            status)  checkServerStatus ;;
+            start)   manageServers start "$3" ;;
+            stop)    manageServers stop "$3" ;;
+            restart) manageServers restart "$3" ;;
+            edit)    editServer "$3" ;;
+            info)    showInfo ;;
+            *)       usage ;;
         esac
         ;;
     update) checkAndUpdateScript ;;
