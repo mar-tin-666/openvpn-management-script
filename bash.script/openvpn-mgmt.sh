@@ -4,31 +4,47 @@
 bold=$(tput bold 2>/dev/null || echo "")
 normal=$(tput sgr0 2>/dev/null || echo "")
 
-# Get the script filename
+# Get the script filename and full path
 scriptFile=$(basename "$BASH_SOURCE")
+scriptFilePath=$(realpath "$BASH_SOURCE")
+
+# Script version
+scriptVersion="v1.1"
 
 # Script to check for updates on GitHub and update the script if a new version is available.
 scriptOnGitHub="https://raw.githubusercontent.com/mar-tin-666/openvpn-management-script/refs/heads/main/bash.script/openvpn-mgmt.sh"
 
-# Base OpenVPN configuration directory
+# Primary configurable variables (defaults — can be overridden in config file)
 openvpnConfigPath="/etc/openvpn"
-
-# Paths to configuration files and directories
-serverConfigPath="$openvpnConfigPath/server"
-easyRsaPath="$openvpnConfigPath/easy-rsa"
-crlPemFile="$easyRsaPath/pki/crl.pem"
-openvpnCrlFile="$openvpnConfigPath/crl.pem"
 clientProfilesDir="/openvpn-client-profiles"
-caCertFile="$easyRsaPath/pki/ca.crt"
-taKeyFile="$easyRsaPath/pki/ta.key"
-configClientPath="$openvpnConfigPath/ccd"
-outputClientPath="$openvpnConfigPath/client-profiles"
-removedClientPath="$openvpnConfigPath/client-removed"
-baseClientPath="$openvpnConfigPath/client-base"
 logsPath="/var/log/openvpn"
-reqPath="$easyRsaPath/pki/reqs"
-issuedPath="$easyRsaPath/pki/issued"
-privatePath="$easyRsaPath/pki/private"
+
+# Load configuration file if it exists (searched in script dir, then /etc/openvpn/)
+configFileLoaded=""
+for _cfgCandidate in "$(dirname "$scriptFilePath")/openvpn-mgmt.conf" "/etc/openvpn/openvpn-mgmt.conf"; do
+    if [[ -f "$_cfgCandidate" ]]; then
+        configFileLoaded="$_cfgCandidate"
+        # shellcheck source=/dev/null
+        source "$_cfgCandidate"
+        break
+    fi
+done
+unset _cfgCandidate
+
+# Derived paths (set after config file load so primary overrides propagate automatically)
+serverConfigPath="${serverConfigPath:-$openvpnConfigPath/server}"
+easyRsaPath="${easyRsaPath:-$openvpnConfigPath/easy-rsa}"
+configClientPath="${configClientPath:-$openvpnConfigPath/ccd}"
+outputClientPath="${outputClientPath:-$openvpnConfigPath/client-profiles}"
+removedClientPath="${removedClientPath:-$openvpnConfigPath/client-removed}"
+baseClientPath="${baseClientPath:-$openvpnConfigPath/client-base}"
+crlPemFile="${crlPemFile:-$easyRsaPath/pki/crl.pem}"
+openvpnCrlFile="${openvpnCrlFile:-$openvpnConfigPath/crl.pem}"
+caCertFile="${caCertFile:-$easyRsaPath/pki/ca.crt}"
+taKeyFile="${taKeyFile:-$easyRsaPath/pki/ta.key}"
+reqPath="${reqPath:-$easyRsaPath/pki/reqs}"
+issuedPath="${issuedPath:-$easyRsaPath/pki/issued}"
+privatePath="${privatePath:-$easyRsaPath/pki/private}"
 
 # Ensure required directories exist
 for dir in "$configClientPath" "$outputClientPath" "$removedClientPath"; do
@@ -39,11 +55,12 @@ done
 cat <<EOF
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-  ${bold}OpenVPN Management Tool v1${normal}
+  ${bold}OpenVPN Management Tool $scriptVersion${normal}
   https://github.com/mar-tin-666/openvpn-management-script
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 EOF
+[[ -n "$configFileLoaded" ]] && echo "  Using configuration file: $configFileLoaded"
 
 # Check if the script is run as root
 if [[ "$EUID" -ne 0 ]]; then
@@ -88,16 +105,15 @@ checkServerStatus() {
         if [[ -f "$file" ]]; then
             filename="$(basename "$file" .conf)"
             serviceName="openvpn-server@$filename"
-            systemctl is-active --quiet "$serviceName"
-            if [[ $? -eq 0 ]]; then
-                echo "[Running] $filename"
+            if systemctl is-active --quiet "$serviceName"; then
+                echo "  • [Running] $filename"
             else
                 logFile=$(grep '^log ' "$file" | awk '{print $2}')
                 logEntry="No log file found"
                 if [[ -f "$logFile" ]]; then
                     logEntry=$(tail -n 1 "$logFile")
                 fi
-                echo "[Stopped] $filename: $logEntry"
+                echo "  • [Stopped] $filename: $logEntry"
             fi
         fi
     done
@@ -120,16 +136,16 @@ checkAndUpdateScript() {
     fi
 
     # Compare local and remote versions
-    if diff -q <(echo "$remoteFileContent") "$scriptFile" >/dev/null; then
+    if diff -q <(printf '%s' "$remoteFileContent") "$scriptFilePath" >/dev/null; then
         echo "Your script is up to date."
     else
         echo "A new version of the script is available! Do you want to update? (y/n)"
         read -r answer
         if [[ "$answer" =~ ^[Yy]$ ]]; then
-            cp "$scriptFile" "${scriptFile}.bak"  # Backup old version
-            echo "$remoteFileContent" > "$scriptFile"
-            chmod +x "$scriptFile"  # Ensure the file remains executable
-            echo "Update complete! Backup created: ${scriptFile}.bak"
+            cp "$scriptFilePath" "${scriptFilePath}.bak"  # Backup old version
+            printf '%s' "$remoteFileContent" > "$scriptFilePath"
+            chmod +x "$scriptFilePath"  # Ensure the file remains executable
+            echo "Update complete! Backup created: ${scriptFilePath}.bak"
             exit 0  # Terminate script after update
         else
             echo "Update canceled. You are using an outdated version."
@@ -141,6 +157,8 @@ checkAndUpdateScript() {
 checkCertificates() {
     local days="$1"
     echo "Checking certificates expiring within $days days..."
+    local currentTimestamp
+    currentTimestamp=$(date +%s)
 
     for certFile in "$issuedPath"/*.crt; do
         [[ ! -f "$certFile" ]] && continue
@@ -149,7 +167,6 @@ checkCertificates() {
         [[ -z "$expiryDate" ]] && echo "Error: Cannot read certificate $certFile" && continue
 
         expiryTimestamp=$(date -d "$expiryDate" +%s)
-        currentTimestamp=$(date +%s)
         daysLeft=$(( (expiryTimestamp - currentTimestamp) / 86400 ))
 
         profileName=$(basename "$certFile" .crt)
@@ -164,19 +181,19 @@ checkCertificates() {
 # Function to list user profiles
 listClients() {
     echo "List of client profiles:"
-    ls "$outputClientPath"/*.ovpn 2>/dev/null | sed 's/.*\///; s/\.ovpn$//' || echo "No profiles found."
+    ls "$outputClientPath"/*.ovpn 2>/dev/null | sed 's/.*\///; s/\.ovpn$//; s/^/  • /' || echo "No profiles found."
 }
 
 # Function to list base configurations
 listConfigs() {
     echo "List of base configurations:"
-    ls "$baseClientPath" 2>/dev/null || echo "No configurations found."
+    ls "$baseClientPath" 2>/dev/null | sed 's/^/  • /' || echo "No configurations found."
 }
 
 # Function to list servers
 listServers() {
     echo "List of servers:"
-    ls "$serverConfigPath"/*.conf 2>/dev/null | sed 's/.*\///; s/\.conf$//' || echo "No servers found."
+    ls "$serverConfigPath"/*.conf 2>/dev/null | sed 's/.*\///; s/\.conf$//; s/^/  • /' || echo "No servers found."
 }
 
 # Function to show connected users
@@ -388,7 +405,7 @@ copyProfiles() {
 
     if id "$localUserName" &>/dev/null; then
         local userHome
-        userHome=$(eval echo ~$localUserName)
+        userHome=$(getent passwd "$localUserName" | cut -d: -f6)
 
         if [[ ! -d "$userHome" ]]; then
             echo "Home directory for local user '$localUserName' does not exist!"
