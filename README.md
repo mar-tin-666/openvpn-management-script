@@ -51,6 +51,28 @@ Commands:
   update                                        - Checks for updates and updates the script.
 ```
 
+`profile log {profileName}` reads server log file paths from each server config file (`log` or `log-append` directive) and then shows matching connect/disconnect events for that user.
+
+If timestamped events are missing, the script tries `journalctl` as a fallback. If no timestamp can be detected in matching events, it prints a hint with recovery steps.
+
+## Troubleshooting timestamps
+
+If OpenVPN logs do not contain timestamps, check whether the service is started with `--suppress-timestamps`.
+
+```bash
+systemctl show -p ExecStart openvpn-server@eventa
+```
+
+If needed, edit the OpenVPN systemd template and remove `--suppress-timestamps` from `ExecStart`:
+
+```bash
+systemctl edit --force --full openvpn-server@.service
+systemctl daemon-reload
+systemctl restart openvpn-server@eventa
+```
+
+Then reconnect a client and verify new log lines in your `log-append` target file.
+
 ## Configuration file
 
 The script supports an optional configuration file `openvpn-mgmt.conf` that overrides built-in path defaults. When a config file is detected, the script displays a notice on startup:

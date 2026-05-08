@@ -108,7 +108,12 @@ checkServerStatus() {
             if systemctl is-active --quiet "$serviceName"; then
                 echo "  • [Running] $filename"
             else
-                logFile=$(grep '^log ' "$file" | awk '{print $2}')
+                logFile=$(getServerLogPath "$file")
+
+                if [[ -n "$logFile" && ! -f "$logFile" && -f "$logsPath/$logFile" ]]; then
+                    logFile="$logsPath/$logFile"
+                fi
+
                 logEntry="No log file found"
                 if [[ -f "$logFile" ]]; then
                     logEntry=$(tail -n 1 "$logFile")
@@ -268,11 +273,238 @@ showInfo() {
     done
 }
 
+# Function to extract OpenVPN log file path from a server config
+getServerLogPath() {
+    local serverConf="$1"
+    local line key value
+    local logPath=""
+    local logAppendPath=""
+
+    while IFS= read -r line; do
+        # Strip inline comments and skip empty lines
+        line="${line%%#*}"
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+
+        if [[ "$line" =~ ^[[:space:]]*(log|log-append)[[:space:]]+(.+)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            value="${BASH_REMATCH[2]}"
+
+            # Trim leading/trailing whitespace
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+
+            # Drop surrounding quotes if present
+            if [[ "$value" =~ ^\"(.*)\"$ ]]; then
+                value="${BASH_REMATCH[1]}"
+            fi
+
+            if [[ "$key" == "log-append" ]]; then
+                logAppendPath="$value"
+            else
+                logPath="$value"
+            fi
+        fi
+    done < "$serverConf"
+
+    # Prefer log-append if both directives are configured.
+    if [[ -n "$logAppendPath" ]]; then
+        echo "$logAppendPath"
+        return 0
+    fi
+
+    if [[ -n "$logPath" ]]; then
+        echo "$logPath"
+        return 0
+    fi
+
+    return 1
+}
+
+showTimestampFixHint() {
+    cat <<EOF
+Hint: No timestamp detected in matching log events.
+To enable timestamps for OpenVPN logs:
+
+  1) Edit systemd unit template:
+     systemctl edit --force --full openvpn-server@.service
+
+  2) Remove '--suppress-timestamps' from ExecStart
+
+  3) Reload and restart:
+     systemctl daemon-reload
+     systemctl restart openvpn-server@<serverName>
+
+  4) Reconnect client and check new log lines.
+EOF
+}
+
 # Function to show login history
 showLog() {
     local username="$1"
-    echo "Displaying login and disconnection history for user '$username'..."
-    echo "... under construction ..."
+
+    if [[ -z "$username" ]]; then
+        echo "No profile name provided!"
+        exit 1
+    fi
+
+    local foundAny=0
+    local foundEvent=0
+    local missingTimestamp=0
+    local noTimestampDetected=0
+    local usedJournalFallback=0
+    local sourceLabel
+    local conf serverName logPath
+    local events fileEvents
+
+    echo "Connection history for user '$username'"
+
+    for conf in "$serverConfigPath"/*.conf; do
+        [[ ! -f "$conf" ]] && continue
+        foundAny=1
+        sourceLabel="file"
+
+        serverName=$(basename "$conf" .conf)
+        logPath=$(getServerLogPath "$conf")
+
+        if [[ -z "$logPath" ]]; then
+            echo "  • [$serverName] Missing 'log' or 'log-append' directive in $conf"
+            continue
+        fi
+
+        if [[ ! -f "$logPath" ]]; then
+            if [[ -f "$logsPath/$logPath" ]]; then
+                logPath="$logsPath/$logPath"
+            fi
+        fi
+
+        if [[ ! -f "$logPath" ]]; then
+            echo "  • [$serverName] Log file not found: $logPath"
+            continue
+        fi
+
+        fileEvents=$(awk -v user="$username" '
+            function extract_ts(line, ts) {
+                ts = "N/A"
+
+                if (match(line, /^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.,][0-9]{1,6})?/)) {
+                    ts = substr(line, RSTART, RLENGTH)
+                } else if (match(line, /^[A-Z][a-z]{2}[[:space:]]+[A-Z][a-z]{2}[[:space:]]+[ 0-9][0-9][[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}([[:space:]]+[A-Z]+)?[[:space:]]+[0-9]{4}/)) {
+                    ts = substr(line, RSTART, RLENGTH)
+                } else if (match(line, /^[A-Z][a-z]{2}[[:space:]]+[ 0-9][0-9][[:space:]]+[0-9]{2}:[0-9]{2}:[0-9]{2}/)) {
+                    ts = substr(line, RSTART, RLENGTH)
+                }
+
+                return ts
+            }
+
+            index($0, user) == 0 { next }
+            {
+                event=""
+
+                if ($0 ~ ("\\[" user "\\] Peer Connection Initiated with")) {
+                    event="CONNECT"
+                } else if ($0 ~ ("MULTI: new connection by client \047" user "\047 will cause previous active sessions")) {
+                    event="RECONNECT_DROP_OLD"
+                } else if ($0 ~ (user "/.*Inactivity timeout")) {
+                    event="DISCONNECT_TIMEOUT"
+                } else if ($0 ~ (user "/.*SIGUSR1\\[[^]]*\\] received, client-instance restarting")) {
+                    event="DISCONNECT_RESTART"
+                }
+
+                if (event != "") {
+                    ts = extract_ts($0)
+                    if (ts == "N/A") {
+                        missing_ts = 1
+                    }
+                    printf "%d\t%s\t%s\t%s\n", FNR, ts, event, $0
+                }
+            }
+
+            END {
+                if (missing_ts == 1) {
+                    printf "__MISSING_TS__\n"
+                }
+            }
+        ' "$logPath")
+
+        events="$fileEvents"
+
+        # If log file lines are missing timestamps, try journald for timestamped history.
+        if [[ "$events" == *"__MISSING_TS__"* ]]; then
+            events=$(journalctl -u "openvpn-server@$serverName" --no-pager -o short-iso 2>/dev/null | awk -v user="$username" '
+                index($0, user) == 0 { next }
+                {
+                    event=""
+
+                    if ($0 ~ ("\\[" user "\\] Peer Connection Initiated with")) {
+                        event="CONNECT"
+                    } else if ($0 ~ ("MULTI: new connection by client \047" user "\047 will cause previous active sessions")) {
+                        event="RECONNECT_DROP_OLD"
+                    } else if ($0 ~ (user "/.*Inactivity timeout")) {
+                        event="DISCONNECT_TIMEOUT"
+                    } else if ($0 ~ (user "/.*SIGUSR1\\[[^]]*\\] received, client-instance restarting")) {
+                        event="DISCONNECT_RESTART"
+                    }
+
+                    if (event != "") {
+                        if (match($0, /^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}([.,][0-9]{1,6})?/)) {
+                            ts = substr($0, RSTART, RLENGTH)
+                        } else {
+                            ts = "N/A"
+                        }
+                        printf "%d\t%s\t%s\t%s\n", NR, ts, event, $0
+                    }
+                }
+            ')
+
+            if [[ -n "$events" ]]; then
+                usedJournalFallback=1
+                sourceLabel="journalctl"
+            else
+                # Keep file-based output if journald had no matching events.
+                events="$fileEvents"
+            fi
+        fi
+
+        if [[ -n "$events" ]]; then
+            if [[ "$events" == *"__MISSING_TS__"* ]]; then
+                missingTimestamp=1
+                events=$(printf '%s\n' "$events" | sed '/^__MISSING_TS__$/d')
+            fi
+
+            if ! printf '%s\n' "$events" | awk -F'\t' 'NF >= 2 && $2 != "N/A" { found = 1 } END { exit(found ? 0 : 1) }'; then
+                noTimestampDetected=1
+            fi
+
+            foundEvent=1
+            echo ""
+            if [[ "$sourceLabel" == "journalctl" ]]; then
+                echo "  • [$serverName] journalctl (fallback, file log has no timestamps)"
+            else
+                echo "  • [$serverName] $logPath"
+            fi
+            printf '%s\n' "$events" | column -t -s $'\t'
+        fi
+    done
+
+    if [[ "$foundAny" -eq 0 ]]; then
+        echo "No server configuration files found in $serverConfigPath"
+        exit 1
+    fi
+
+    if [[ "$foundEvent" -eq 0 ]]; then
+        echo ""
+        echo "No connection/disconnection events found for user '$username'."
+    elif [[ "$noTimestampDetected" -eq 1 ]]; then
+        echo ""
+        showTimestampFixHint
+    elif [[ "$usedJournalFallback" -eq 1 ]]; then
+        echo ""
+        echo "Note: Timestamped output was taken from journald because file logs were missing timestamps."
+    elif [[ "$missingTimestamp" -eq 1 ]]; then
+        echo ""
+        echo "Note: Some events do not include timestamps in the log lines (likely OpenVPN with suppressed timestamps)."
+    fi
 }
 
 # Function to refresh CRL and restart OpenVPN servers
