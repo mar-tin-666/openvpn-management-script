@@ -9,7 +9,7 @@ scriptFile=$(basename "$BASH_SOURCE")
 scriptFilePath=$(realpath "$BASH_SOURCE")
 
 # Script version
-scriptVersion="v1.1"
+scriptVersion="v1.2.0"
 
 # Script to check for updates on GitHub and update the script if a new version is available.
 scriptOnGitHub="https://raw.githubusercontent.com/mar-tin-666/openvpn-management-script/refs/heads/main/bash.script/openvpn-mgmt.sh"
